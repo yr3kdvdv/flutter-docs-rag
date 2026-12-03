@@ -11,9 +11,8 @@
   errors and are not mixed with refusals;
 - the test split is opened only with --final (N03), recorded in meta.
 
-Full mode runs the same code path as `pipeline.ask` (`_ask_inner`) inside the eval trace, so the
-answer is produced exactly like in the service; the LLM is wrapped only to record the excerpts it
-received, which the judge needs for faithfulness.
+Full mode runs the same code path as `pipeline.ask` (`_ask_inner`) inside the eval trace. The
+judge receives the numbered excerpts separately from the generator's prompt.
 """
 
 from __future__ import annotations
@@ -59,19 +58,6 @@ class RunSummary:
 
 def default_run_id(config_id: str, mode: str, split: str) -> str:
     return f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{config_id}-{mode}-{split}"
-
-
-class _RecordingLLM:
-    """Delegates to the real LLM and keeps the user text (numbered excerpts + question)."""
-
-    def __init__(self, inner: Any):
-        self.inner = inner
-        self.model_id = getattr(inner, "model_id", None)
-        self.last_user_text: str | None = None
-
-    def generate(self, prompt, user_text):
-        self.last_user_text = user_text
-        return self.inner.generate(prompt, user_text)
 
 
 @contextmanager
@@ -135,7 +121,7 @@ def run_evaluation(
     run_meta = rt.run_metadata()
     if run_meta.get("corpus_commit") is None:
         raise RagError(
-            f"no manifest for corpus {rt.cfg.corpus.name!r} in {rt.data_dir}: run ingest first"
+            f"no verified snapshot for collection {rt.cfg.collection_name!r}: run ingest first"
         )
     stale = [i.id for i in dataset.items if i.corpus_commit != run_meta["corpus_commit"]]
     if stale:
@@ -154,19 +140,22 @@ def run_evaluation(
         "dataset_version": dataset.version,
         "dataset_sha256": dataset.sha256,
         "config_fingerprint": run_meta["config_fingerprint"],
+        "git_sha": run_meta["git_sha"],
+        "git_dirty": run_meta["git_dirty"],
+        "corpus_commit": run_meta["corpus_commit"],
+        "prompt_sha256": run_meta["prompt_sha256"],
         "judge_model": judge.model_id if judge else None,
         "judge_prompt_sha256": judge.prompt.sha256[:16] if judge else None,
     }
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else None
     if meta is not None:
-        diff = {
-            k: (meta["identity"].get(k), v)
-            for k, v in identity.items()
-            if meta["identity"].get(k) != v
-        }
+        previous = {**meta["pipeline"], **meta["identity"]}
+        diff = {k: (previous.get(k), v) for k, v in identity.items() if previous.get(k) != v}
         if diff:
             raise RunMismatchError(f"run {run_id} exists with different settings: {diff}")
     else:
+        if raw_path.exists() and raw_path.stat().st_size:
+            raise RunMismatchError(f"run {run_id} has raw attempts without provenance")
         (out / "config.yaml").write_text(
             yaml.safe_dump(rt.cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
         )
@@ -198,16 +187,16 @@ def run_evaluation(
                 else None
             ),
             "langfuse": {"enabled": rt.tracer.enabled, "session_id": run_id},
+            "complete": False,
             "invocations": [],
         }
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
     rows = _read_raw(raw_path)
     done = {r["id"] for r in rows if r.get("error") is None}
     attempts = _count(r["id"] for r in rows)
     invocation = {"started_at": _now(), **git_revision(), "processed": 0, "skipped": 0}
 
-    if mode == "full":
-        rt.llm = _RecordingLLM(rt.llm)
     todo = [i for i in dataset.items if i.id not in done]
     invocation["skipped"] = len(dataset.items) - len(todo)
     if limit is not None:
@@ -265,10 +254,20 @@ def _count(values) -> dict[str, int]:
     return out
 
 
+def _provider_stats(rt) -> dict:
+    providers = {"embedding": rt.embedder, "rerank": rt.reranker}
+    return {
+        stage: asdict(stats)
+        for stage, provider in providers.items()
+        if (stats := getattr(provider, "stats", None)) is not None
+    }
+
+
 def _run_item(rt, item: QAItem, *, mode: str, run_id: str, judge, base_meta: dict) -> dict:
     from flutter_rag.pipeline import Answer, _ask_inner, _candidate_row, search
 
     t0 = time.monotonic()
+    before = _provider_stats(rt)
     row: dict[str, Any] = {
         "id": item.id,
         "run_id": run_id,
@@ -301,18 +300,25 @@ def _run_item(rt, item: QAItem, *, mode: str, run_id: str, judge, base_meta: dic
         row["trace_id"] = rt.tracer.current_trace_id()
         try:
             if mode == "retrieval":
-                found = search(rt, item.question, lat)
+                found = search(rt, item.question, lat, expected_commit=metadata["corpus_commit"])
                 row["retrieved"] = [_candidate_row(c) for c in found.retrieved]
                 row["ranked"] = [_candidate_row(c) for c in found.ranked]
                 row["context_chunk_ids"] = [i.candidate.chunk.chunk_id for i in found.context]
+                row["context_tokens_est"] = sum(
+                    i.candidate.chunk.token_count for i in found.context
+                )
                 row["dropped"] = found.dropped
             else:
                 answer = Answer(
-                    status="upstream_error", question=item.question, text=None, sources=[]
+                    status="upstream_error",
+                    question=item.question,
+                    text=None,
+                    sources=[],
+                    meta={"corpus_commit": metadata["corpus_commit"]},
                 )
-                rt.llm.last_user_text = None
+                context = ""
                 try:
-                    _ask_inner(rt, item.question, answer, lat)
+                    context = _ask_inner(rt, item.question, answer, lat)
                 except UpstreamError as err:
                     answer.status, answer.error = "upstream_error", err.to_dict()
                 row["ranked"] = answer.ranked
@@ -328,8 +334,8 @@ def _run_item(rt, item: QAItem, *, mode: str, run_id: str, judge, base_meta: dic
                     row["error"] = {"stage": "answer", **(answer.error or {})}
                 else:
                     row["generation"] = _generation(item, answer)
-                    if answer.status == "answered":
-                        row["judge"] = _judge(rt, judge, item, answer)
+                    if item.answerable and answer.status == "answered":
+                        row["judge"] = _judge(rt, judge, item, answer, context)
                         row["generation"]["judge"] = {
                             k: row["judge"][k] for k in ("correctness", "faithfulness")
                         }
@@ -339,6 +345,10 @@ def _run_item(rt, item: QAItem, *, mode: str, run_id: str, judge, base_meta: dic
                 )
         except UpstreamError as err:
             row["error"] = {"stage": "judge" if mode == "full" else "retrieval", **err.to_dict()}
+        row["provider_usage"] = {
+            stage: {key: round(value - before[stage][key], 4) for key, value in totals.items()}
+            for stage, totals in _provider_stats(rt).items()
+        }
         row["latency_ms"] = {**lat, "total": round((time.monotonic() - t0) * 1000, 1)}
 
         if row["error"] is not None:
@@ -374,8 +384,7 @@ def _generation(item: QAItem, answer) -> dict:
     }
 
 
-def _judge(rt, judge: Judge, item: QAItem, answer) -> dict:
-    context = rt.llm.last_user_text or ""
+def _judge(rt, judge: Judge, item: QAItem, answer, context: str) -> dict:
     with rt.tracer.observe(
         "judge",
         as_type="generation",

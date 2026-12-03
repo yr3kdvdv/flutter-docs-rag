@@ -4,26 +4,29 @@ from __future__ import annotations
 
 import re
 import time
+from collections import defaultdict
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
+from uuid import uuid4
 
 from flutter_rag.config import Settings
 from flutter_rag.embeddings import CachedEmbedder, EmbeddingCache, EmbeddingProvider, make_embedder
 from flutter_rag.errors import IndexNotReadyError, MissingSecretError, UpstreamError
 from flutter_rag.filtering import ContextItem, build_context, filter_candidates, render_context
 from flutter_rag.generation import GeminiLLM, LLMResult, Prompt, load_prompt
-from flutter_rag.grabber import RawStore, grab, load_latest_manifest
+from flutter_rag.grabber import RawStore, grab, manifest_dir
 from flutter_rag.grabber.github import GitHubClient
+from flutter_rag.grabber.manifest import Manifest
 from flutter_rag.observability import Tracer, git_revision
 from flutter_rag.preprocessing import PREPROCESS_VERSION
-from flutter_rag.preprocessing.chunking import chunk_document
-from flutter_rag.preprocessing.clean import clean_markdown
+from flutter_rag.preprocessing.chunking import Chunk, chunk_document
+from flutter_rag.preprocessing.clean import clean_markdown, split_fences
 from flutter_rag.ratelimit import RateLimiter
 from flutter_rag.reranking import make_reranker
 from flutter_rag.retrieval import Candidate, retrieve
 from flutter_rag.runconfig import DOCS_INCLUDES_ROOT, RunConfig
-from flutter_rag.vectorstore import VectorStore, open_qdrant
+from flutter_rag.vectorstore import PAYLOAD_SOURCE, VectorStore, open_qdrant
 
 REQUIRED_SECRETS = {
     "ingest": ["GEMINI_API_KEY", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"],
@@ -48,6 +51,14 @@ def require_secrets(settings: Settings, command: str, cfg: RunConfig | None = No
 
 
 # --------------------------------------------------------------------------- runtime
+@dataclass(frozen=True)
+class IndexSnapshot:
+    commit: str
+    repo: str
+    points: int
+    generation: str
+
+
 class Runtime:
     """Long-lived resources shared by CLI commands and the API (one Qdrant client!)."""
 
@@ -97,15 +108,106 @@ class Runtime:
         self.cache.close()
         self.client.close()
 
+    def index_snapshot(self) -> IndexSnapshot | None:
+        points = self.store.count()
+        if not points:
+            return None
+        match self.store.read_snapshot():
+            case None:
+                # Pre-stage-08 indexes have no completion marker.
+                return self._legacy_snapshot(points)
+            case {
+                "commit": str(commit),
+                "repo": str(repo),
+                "points": int(saved_points),
+                "generation": str(generation),
+            } if type(saved_points) is int and saved_points == points:
+                return IndexSnapshot(commit, repo, points, generation)
+        # Pending and malformed records cannot fall back to legacy provenance.
+        return None
+
+    def _legacy_snapshot(self, points: int) -> IndexSnapshot | None:
+        stored = dict(self.store.source_points())
+        commits = {p.get("source_commit") for p in stored.values()}
+        if len(commits) != 1 or len(stored) != points:
+            return None
+        commit = next(iter(commits))
+        if not isinstance(commit, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", commit):
+            return None
+        path = manifest_dir(self.data_dir, self.cfg.corpus.name) / f"{commit}.json"
+        if not path.is_file():
+            return None
+        manifest = Manifest.from_json(path.read_text())
+        if manifest.commit_sha != commit or manifest.repo != self.cfg.corpus.repo:
+            return None
+        if any(doc.status == "failed" for doc in manifest.documents.values()):
+            return None
+        expected = {doc_id: doc for doc_id, doc in manifest.documents.items() if doc.status == "ok"}
+        for point in stored.values():
+            doc = expected.get(point.get("document_id"))
+            if not doc or point.get("blob_sha") != doc.blob_sha:
+                return None
+            if point.get("source") != PAYLOAD_SOURCE:
+                return None
+        raw = RawStore(self.data_dir / "raw")
+        if any(
+            not raw.has(sha)
+            for doc in expected.values()
+            for sha in (doc.blob_sha, *doc.includes.values())
+        ):
+            # A sidecar only records document versions, so it cannot prove that
+            # every chunk is present. Ingest can download and verify missing raw data.
+            return None
+        expected_points = {
+            chunk.chunk_id: (doc_id, chunk.content_hash)
+            for doc_id in expected
+            for chunk in _document_chunks(self, manifest, raw, doc_id)[0]
+        }
+        actual_points = {
+            key: (point["document_id"], point.get("content_hash")) for key, point in stored.items()
+        }
+        if expected_points != actual_points:
+            return None
+        if self.store.read_snapshot() is not None:
+            # Another writer began while the legacy collection was being read.
+            return None
+        return IndexSnapshot(commit, manifest.repo, points, "legacy")
+
+    def check_index(
+        self, snapshot: IndexSnapshot | None, expected_commit: str | None = None
+    ) -> IndexSnapshot:
+        if snapshot is None:
+            raise IndexNotReadyError(
+                f"индекс {self.store.collection} пуст или снимок не подтверждён — "
+                "сначала `flutter-rag ingest`"
+            )
+        ref = self.cfg.corpus.ref
+        pinned_commit = ref.lower() if re.fullmatch(r"[0-9a-fA-F]{40}", ref) else None
+        different_commit = next(
+            (sha for sha in (pinned_commit, expected_commit) if sha and snapshot.commit != sha),
+            None,
+        )
+        if snapshot.repo != self.cfg.corpus.repo or different_commit:
+            raise IndexNotReadyError(
+                f"индекс {self.store.collection} использует снимок "
+                f"{snapshot.repo}@{snapshot.commit}; "
+                f"ожидался {self.cfg.corpus.repo}@{different_commit or ref} — "
+                "сначала `flutter-rag ingest` с нужным конфигом"
+            )
+        return snapshot
+
     def run_metadata(self) -> dict[str, Any]:
-        # Manifests are keyed by corpus.name, like collections: configs that differ only in
-        # LLM/prompt/top_k share one snapshot and one index (contract §1).
-        manifest = load_latest_manifest(self.data_dir, self.cfg.corpus.name)
+        snapshot = self.index_snapshot()
+        if snapshot is not None:
+            self.check_index(snapshot)
+        return self._metadata(snapshot)
+
+    def _metadata(self, snapshot: IndexSnapshot | None) -> dict[str, Any]:
         return {
             "config_id": self.cfg.config_id,
             "config_fingerprint": self.cfg.fingerprint(),
             "collection": self.cfg.collection_name,
-            "corpus_commit": manifest.commit_sha if manifest else None,
+            "corpus_commit": snapshot.commit if snapshot else None,
             "embedding_model": f"{self.cfg.embedding.model}@{self.cfg.embedding.dimensions}",
             "llm_model": self.cfg.generation.model,
             "thinking_budget": self.cfg.generation.thinking_budget,
@@ -141,11 +243,16 @@ class IngestReport:
 
 
 def ingest(rt: Runtime) -> IngestReport:
+    with rt.store.ingest_lock():
+        return _ingest(rt)
+
+
+def _ingest(rt: Runtime) -> IngestReport:
     t0 = time.monotonic()
     cfg = rt.cfg
-    meta = rt.run_metadata()
-    # The snapshot is only known after grab; before it latest.json holds the PREVIOUS one,
-    # so it must not be reported as this run's corpus_commit (review F5).
+    previous = rt.index_snapshot()
+    meta = rt._metadata(previous)
+    # Grab has yet to resolve the new ref. Use the collection's previous snapshot.
     meta["previous_corpus_commit"] = meta.pop("corpus_commit")
     with (
         rt.tracer.trace(
@@ -172,40 +279,62 @@ def ingest(rt: Runtime) -> IngestReport:
             )
         after_grab.enter_context(rt.tracer.annotate(root, {"corpus_commit": manifest.commit_sha}))
 
+        indexed = defaultdict(dict)
+        if rt.store.exists():
+            for point_id, point in rt.store.source_points():
+                doc_id = point.get("document_id")
+                if point.get("source") != PAYLOAD_SOURCE or not isinstance(doc_id, str):
+                    raise IndexNotReadyError(f"неизвестный формат точек в {rt.store.collection}")
+                indexed[doc_id][point_id] = (point.get("blob_sha"), point.get("content_hash"))
+        # A recreated or empty collection must not reuse progress from its old sidecar.
+        state = rt.store.load_state() if indexed else {}
         rt.store.ensure()
-        state = rt.store.load_state()
+        raw = RawStore(rt.data_dir / "raw")
         ok_docs = {k: d for k, d in manifest.documents.items() if d.status == "ok"}
         failed_docs = {k for k, d in manifest.documents.items() if d.status == "failed"}
-        to_index = [k for k in sorted(ok_docs) if state.get(k) != _index_version(manifest, k)]
+        known_snapshot = (
+            previous and previous.commit == manifest.commit_sha and previous.repo == manifest.repo
+        )
+        to_index = []
+        for doc_id, doc in sorted(ok_docs.items()):
+            version = _index_version(manifest, doc_id)
+            stored_points = indexed.get(doc_id, {})
+            known_version = state.get(doc_id) == version
+            if (
+                previous
+                and stored_points
+                and known_version
+                and all(blob_sha == doc.blob_sha for blob_sha, _ in stored_points.values())
+            ):
+                continue
+            if known_version or known_snapshot:
+                chunks, _ = _document_chunks(rt, manifest, raw, doc_id)
+                if stored_points == {
+                    chunk.chunk_id: (doc.blob_sha, chunk.content_hash) for chunk in chunks
+                }:
+                    state[doc_id] = version
+                    continue
+            to_index.append(doc_id)
         # Remove only pages that left the snapshot or are excluded on purpose (skipped).
         # A failed download keeps the last good version and its state (review F2).
-        to_remove = sorted(set(state) - set(ok_docs) - failed_docs)
-        stale = sorted(failed_docs & set(state))
+        to_remove = sorted((set(state) | set(indexed)) - set(ok_docs) - failed_docs)
+        stale = sorted(failed_docs & indexed.keys())
 
-        raw = RawStore(rt.data_dir / "raw")
-
-        def resolver(doc_includes: dict[str, str]):
-            def resolve(target: str) -> str | None:
-                sha = doc_includes.get(DOCS_INCLUDES_ROOT + target)
-                return raw.read(sha) if sha and raw.has(sha) else None
-
-            return resolve
+        # Retain the previous certified snapshot if a download failure did not
+        # change anything in the collection. Any point mutation is marked before it
+        # happens so an interrupted reindex cannot masquerade as either snapshot.
+        pending = IndexSnapshot(manifest.commit_sha, manifest.repo, -1, uuid4().hex)
+        if to_index or to_remove:
+            rt.store.write_snapshot(asdict(pending))
 
         missing_renders: dict[str, list[str]] = {}
         upserted = 0
         with rt.tracer.observe("preprocess_embed_upsert", input={"documents": to_index}) as obs:
             for doc_id in to_index:
                 doc = ok_docs[doc_id]
-                cleaned = clean_markdown(raw.read(doc.blob_sha), resolver(doc.includes))
-                if cleaned.missing_renders:
-                    missing_renders[doc_id] = cleaned.missing_renders
-                chunks = chunk_document(
-                    document_id=doc_id,
-                    title=cleaned.title or doc_id,
-                    url=doc.url,
-                    body=cleaned.body,
-                    cfg=cfg.chunking,
-                )
+                chunks, missing = _document_chunks(rt, manifest, raw, doc_id)
+                if missing:
+                    missing_renders[doc_id] = missing
                 vectors = rt.embedder.embed([c.embed_text for c in chunks], "document")
                 rt.store.delete_document(doc_id)  # replaces the old version, no duplicates
                 rt.store.upsert(
@@ -223,7 +352,7 @@ def ingest(rt: Runtime) -> IngestReport:
                 rt.store.save_state(state)  # progress survives an interrupted run
             for doc_id in to_remove:
                 rt.store.delete_document(doc_id)
-                state.pop(doc_id)
+                state.pop(doc_id, None)
                 rt.store.save_state(state)
             stats = asdict(rt.embedder.stats)
             obs.update(
@@ -235,6 +364,17 @@ def ingest(rt: Runtime) -> IngestReport:
                 }
             )
 
+        points = rt.store.count()
+        rt.store.save_state(state)
+        if not res.failed and (
+            to_index
+            or to_remove
+            or previous is None
+            or previous.generation == "legacy"
+            or previous.commit != manifest.commit_sha
+            or previous.repo != manifest.repo
+        ):
+            rt.store.write_snapshot(asdict(replace(pending, points=points)))
         statuses = {
             s: sum(d.status == s for d in manifest.documents.values())
             for s in ("ok", "skipped", "failed")
@@ -248,7 +388,7 @@ def ingest(rt: Runtime) -> IngestReport:
             indexed_documents=to_index,
             removed_documents=to_remove,
             chunks_upserted=upserted,
-            points_total=rt.store.count(),
+            points_total=points,
             embedding=stats,
             failed=res.failed,
             stale_documents=stale,
@@ -260,6 +400,26 @@ def ingest(rt: Runtime) -> IngestReport:
     rt.tracer.flush()
     report.trace_url = rt.tracer.trace_url(report.trace_id)
     return report
+
+
+def _document_chunks(
+    rt: Runtime, manifest: Manifest, raw: RawStore, doc_id: str
+) -> tuple[list[Chunk], list[str]]:
+    doc = manifest.documents[doc_id]
+
+    def resolve(target: str) -> str | None:
+        sha = doc.includes.get(DOCS_INCLUDES_ROOT + target)
+        return raw.read(sha) if sha and raw.has(sha) else None
+
+    cleaned = clean_markdown(raw.read(doc.blob_sha), resolve)
+    chunks = chunk_document(
+        document_id=doc_id,
+        title=cleaned.title or doc_id,
+        url=doc.url,
+        body=cleaned.body,
+        cfg=rt.cfg.chunking,
+    )
+    return chunks, cleaned.missing_renders
 
 
 # --------------------------------------------------------------------------- ask
@@ -308,7 +468,7 @@ class _Timer:
 
 
 def ask(rt: Runtime, question: str) -> Answer:
-    meta = rt.run_metadata()
+    meta = rt._metadata(None)
     lat: dict[str, float] = {}
     answer = Answer(status="upstream_error", question=question, text=None, sources=[], meta=meta)
     not_ready: IndexNotReadyError | None = None
@@ -317,7 +477,10 @@ def ask(rt: Runtime, question: str) -> Answer:
     ) as root:
         answer.trace_id = rt.tracer.current_trace_id()
         try:
-            _ask_inner(rt, question, answer, lat)
+            snapshot = rt.check_index(rt.index_snapshot())
+            answer.meta["corpus_commit"] = snapshot.commit
+            with rt.tracer.annotate(root, {"corpus_commit": snapshot.commit}):
+                _ask_inner(rt, question, answer, lat)
         except UpstreamError as err:
             answer.status, answer.error = "upstream_error", err.to_dict()
             root.update(level="ERROR", status_message=str(err))
@@ -365,17 +528,20 @@ def _candidate_row(c: Candidate) -> dict:
     }
 
 
-def search(rt: Runtime, question: str, lat: dict[str, float] | None = None) -> SearchResult:
+def search(
+    rt: Runtime,
+    question: str,
+    lat: dict[str, float] | None = None,
+    *,
+    expected_commit: str | None = None,
+) -> SearchResult:
     """retrieve -> filter -> rerank -> build_context, one observation per stage.
 
     Raises IndexNotReadyError on an empty index and UpstreamError on provider failures.
     """
     cfg, tr = rt.cfg, rt.tracer
     lat = lat if lat is not None else {}
-    if rt.store.count() == 0:
-        raise IndexNotReadyError(
-            f"индекс {rt.store.collection} пуст или не создан — сначала `flutter-rag ingest`"
-        )
+    snapshot = rt.check_index(rt.index_snapshot(), expected_commit)
     with (
         tr.observe(
             "retrieve",
@@ -386,6 +552,8 @@ def search(rt: Runtime, question: str, lat: dict[str, float] | None = None) -> S
         _Timer(lat, "retrieve"),
     ):
         candidates = retrieve(question, rt.embedder, rt.store, cfg.retrieval.top_k)
+        if rt.index_snapshot() != snapshot:
+            raise IndexNotReadyError("Снимок индекса изменился во время поиска — повторите запрос.")
         obs.update(output=[_candidate_row(c) for c in candidates])
 
     with tr.observe(
@@ -426,20 +594,70 @@ def search(rt: Runtime, question: str, lat: dict[str, float] | None = None) -> S
     return SearchResult(candidates, report.kept, ranked, items, dict(report.dropped))
 
 
-def _ask_inner(rt: Runtime, question: str, answer: Answer, lat: dict[str, float]) -> None:
-    cfg, tr = rt.cfg, rt.tracer
-    found = search(rt, question, lat)
+def _ask_inner(rt: Runtime, question: str, answer: Answer, lat: dict[str, float]) -> str:
+    tr = rt.tracer
+    found = search(rt, question, lat, expected_commit=answer.meta["corpus_commit"])
     answer.retrieved = [_candidate_row(c) for c in found.retrieved]
     answer.ranked = [_candidate_row(c) for c in found.ranked]
     items = found.context
+    language = question_language(question)
 
     if not items:
         # Below threshold / nothing indexed: refuse WITHOUT calling the LLM.
         answer.status = "insufficient_context"
-        answer.text = REFUSAL_TEXT[question_language(question)]
-        return
+        answer.text = REFUSAL_TEXT[language]
+        return ""
 
-    user_text = rt.prompt.render_user(context=render_context(items), question=question)
+    context = render_context(items)
+    user_text = rt.prompt.render_user(context=context, question=question)
+    retry_instruction = _GENERATION_RETRY.format(
+        language="Russian" if language == "ru" else "English"
+    )
+    for attempt, instruction in enumerate(("", retry_instruction), start=1):
+        result = _generate_answer(rt, user_text, lat, attempt, instruction)
+        usage = answer.usage or {}
+        for metric, value in result.usage.items():
+            usage[metric] = usage.get(metric, 0) + value
+        answer.usage = usage
+        with tr.observe(
+            "validate", input=result.parsed.model_dump(), metadata={"attempt": attempt}
+        ) as obs:
+            accepted = _apply_llm_result(answer, result, items, language)
+            obs.update(
+                output={
+                    "accepted": accepted,
+                    "status": answer.status,
+                    "warnings": list(answer.warnings),
+                    "sources": [s.number for s in answer.sources],
+                }
+            )
+        if accepted:
+            return context
+
+    raise UpstreamError("gemini", "bad_request", "model answer failed validation after one retry")
+
+
+_GENERATION_RETRY = (
+    "Correct the output format. Write the answer prose in {language}. Preserve identifiers and "
+    "code. If answering, include at least one citation from the numbered excerpts and use "
+    "exactly the same citation numbers in the prose and the citations array. If the excerpts do "
+    "not support an answer, return insufficient_context with an empty citations array."
+)
+
+
+def _generate_answer(
+    rt: Runtime, user_text: str, lat: dict[str, float], attempt: int, instruction: str
+) -> LLMResult:
+    cfg, tr = rt.cfg, rt.tracer
+    prompt = rt.prompt
+    metadata = {
+        "prompt": f"{prompt.name}/{prompt.version}",
+        "prompt_sha256": prompt.sha256,
+        "attempt": attempt,
+    }
+    if instruction:
+        metadata["repair_instruction"] = instruction
+        prompt = replace(prompt, system=f"{prompt.system}\n\n{instruction}")
     with (
         tr.observe(
             "llm",
@@ -450,30 +668,17 @@ def _ask_inner(rt: Runtime, question: str, answer: Answer, lat: dict[str, float]
                 "temperature": cfg.generation.temperature,
                 "max_output_tokens": cfg.generation.max_output_tokens,
             },
-            metadata={
-                "prompt": f"{rt.prompt.name}/{rt.prompt.version}",
-                "prompt_sha256": rt.prompt.sha256,
-            },
+            metadata=metadata,
         ) as gen,
-        _Timer(lat, "llm"),
+        _Timer(lat, "llm" if attempt == 1 else "llm_retry"),
     ):
-        result: LLMResult = rt.llm.generate(rt.prompt, user_text)
+        result: LLMResult = rt.llm.generate(prompt, user_text)
         gen.update(
             output=result.raw_text,
             usage_details=result.usage,
             metadata={"model_version": result.model_version},
         )
-    answer.usage = result.usage
-
-    with tr.observe("validate", input=result.parsed.model_dump()) as obs:
-        _apply_llm_result(answer, result, items, question_language(question))
-        obs.update(
-            output={
-                "status": answer.status,
-                "warnings": answer.warnings,
-                "sources": [s.number for s in answer.sources],
-            }
-        )
+    return result
 
 
 _CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
@@ -495,6 +700,12 @@ _QUOTED = re.compile(
     re.DOTALL,
 )
 _LETTER = re.compile(r"[^\W\d_]")
+_CITATION = re.compile(r"(?<!\\)\[([0-9]+)\](?!\()")
+_INLINE_ANSWER_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+_CYRILLIC_WORD = re.compile(r"[а-яё]+", re.IGNORECASE)
+_LATIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:[./:-][A-Za-z0-9_]+)*")
+_ANSWER_URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
+_LANGUAGE_NEUTRAL_NAMES = {"dart", "flutter"}
 
 
 def question_language(question: str) -> str:
@@ -510,23 +721,53 @@ def question_language(question: str) -> str:
     return "ru" if _CYRILLIC.search(text) else "en"
 
 
-def _apply_llm_result(answer: Answer, result: LLMResult, items, language: str = "en") -> None:
+def _apply_llm_result(
+    answer: Answer, result: LLMResult, items: list[ContextItem], language: str
+) -> bool:
     parsed = result.parsed
-    by_number = {i.number: i for i in items}
-    valid = [n for n in dict.fromkeys(parsed.citations) if n in by_number]
-    invalid = [n for n in parsed.citations if n not in by_number]
-    if invalid:
-        answer.warnings.append(f"unsupported_citation: {invalid}")
-    answer.text = parsed.answer
     if parsed.status == "insufficient_context":
         answer.status = "insufficient_context"
         answer.text = REFUSAL_TEXT[language]
-        return
-    if language == "ru" and not _CYRILLIC.search(parsed.answer):
-        answer.warnings.append("answer_language_mismatch: expected ru")
+        return True
+
+    prose = "\n".join(
+        _INLINE_ANSWER_CODE.sub(" ", segment)
+        for is_code, segment in split_fences(parsed.answer)
+        if not is_code
+    )
+    outside_quotes = _QUOTED.sub(" ", prose)
+    by_number = {i.number: i for i in items}
+    by_marker = {str(n): n for n in by_number}
+    declared = list(dict.fromkeys(parsed.citations))
+    inline = list(dict.fromkeys(_CITATION.findall(outside_quotes)))
+    valid = [n for n in declared if n in by_number]
+    warnings = []
+    if invalid := [n for n in declared if n not in by_number]:
+        warnings.append(f"unsupported_citation: {invalid}")
+    if invalid_inline := [marker for marker in inline if marker not in by_marker]:
+        warnings.append(f"unsupported_inline_citation: [{', '.join(invalid_inline)}]")
+    if set(valid) != {by_marker[marker] for marker in inline if marker in by_marker}:
+        warnings.append("citation_text_mismatch")
     if not valid:
-        answer.warnings.append("answered_without_citations")
+        warnings.append("answered_without_citations")
+    language_text = _ANSWER_URL.sub(" ", outside_quotes)
+    russian_words = len(_CYRILLIC_WORD.findall(language_text))
+    english_words = sum(
+        word.isalpha()
+        and (word.islower() or word.istitle())
+        and word.lower() not in _LANGUAGE_NEUTRAL_NAMES
+        for word in _LATIN_WORD.findall(language_text)
+    )
+    if (language == "en" and russian_words > english_words) or (
+        language == "ru" and english_words > russian_words
+    ):
+        warnings.append(f"answer_language_mismatch: expected {language}")
+    if warnings:
+        answer.warnings.extend(warning for warning in warnings if warning not in answer.warnings)
+        return False
+
     answer.status = "answered"
+    answer.text = parsed.answer
     for n in valid:
         c = by_number[n].candidate
         answer.sources.append(
@@ -539,6 +780,7 @@ def _apply_llm_result(answer: Answer, result: LLMResult, items, language: str = 
                 c.chunk.chunk_id,
             )
         )
+    return True
 
 
 def _index_version(manifest, document_id: str) -> str:

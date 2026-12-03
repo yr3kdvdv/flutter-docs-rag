@@ -1,75 +1,67 @@
-# Handoff этапа 05b → этап 06
+# Handoff этапа 08 — выпуск и пробная защита
 
 ```yaml
-task_id: LAB1-005B
-sender_role: "Codex (GPT-6), независимый проверяющий черновика и исполнитель правок по отчёту"
-receiver_role: "Координатор проекта, затем исполнитель этапа 06"
-status: ready_for_next_step
-goal: "Передать проверенный датасет для исследования влияния конфигураций RAG"
+task_id: LAB1-008
+sender_role: "Codex (GPT-6), интеграция и проверка выпуска"
+receiver_role: "Координатор пробной защиты"
+status: waiting_for_student
+goal: "Показать рабочую систему и проверить понимание основных архитектурных решений"
 repository: "https://github.com/yr3kdvdv/flutter-docs-rag"
-branch: "stage-05-full-pipeline"
-commit_sha: "cafe488706a064465c7991e541847b99166af45d"
-worktree: "Основной checkout outputs/flutter-docs-rag. SHA выше закрепляет датасет и тесты."
+branch: "stage-08-release"
+release: "https://github.com/yr3kdvdv/flutter-docs-rag/releases/tag/lab1-v1.0.1"
+commit_sha: "35ba4cc23b64f2e066054c50c8d1fa93f21166fc"
+worktree: "SHA закрепляет код и сценарий, проверенный живым запуском. Документальные результаты в последующем коммите ветки."
 working_tree_clean: false
 untracked:
   - "lab1/2026-11-04-213321-projectstate-latest-handoff.txt"
   - "lab1/claude_pad_last_dialog.txt"
 requirements:
-  - "docs/requirements.md, R30/R31/R32 и N02/N03/N04"
-  - "docs/contracts/stage05.md §5.1–5.3"
-  - "prompts/06-research.md"
+  - "docs/requirements.md, прежде всего R34/R36/R37, P01, N02/N03"
+  - "prompts/08-release-defense.md"
 read_first:
-  - AGENTS.md
+  - docs/PROJECT_BRIEF.md
   - docs/PROJECT_STATE.md
-  - docs/architecture.md
-  - docs/RESEARCH_PLAN.md
-  - docs/reviews/dataset-check.md
-  - lab1/evaluation/datasets/flutter-qa-v1/README.md
-  - docs/evidence/stage05/README.md
-allowed_paths:
-  - "Экспериментальные конфигурации, артефакты и отчёт из prompts/06-research.md"
-  - "docs/PROJECT_STATE.md и docs/handoffs/latest.md после этапа"
+  - docs/defense/demo-script.md
+  - docs/defense/questions.md
+  - docs/evidence/stage08/README.md
+  - lab1/experiments/report.md
 do_not_edit:
-  - "Принятые dev.jsonl и test.jsonl при подборе конфигураций. Они закреплены контрольными суммами."
-  - "Незакоммиченные экспорты диалогов из untracked"
+  - "Принятые dev.jsonl, test.jsonl, замороженный конфиг и сохранённые артефакты этапа 06"
+  - "Два экспорта диалогов в lab1"
 decisions:
-  - "Исходный dataset независимо проверен на af6ab74. Применены предложения для 29 вопросов, содержание 16 вопросов сохранено."
-  - "flutter-qa-v1 сохраняет 15 dev и 30 test, пять типов и 23 ru / 22 en. Все записи verified."
-  - "Настраивать конфигурации по dev. Использовать test с --final после выбора конфигурации."
-  - "Исходные прогоны dev этапа 05 использовали черновик. Для сравнений этапа 06 запустить новый baseline."
-  - "Baseline полного корпуса full-gemini-section512, prompt answer/v1.2. Judge gemini-3.1-flash-lite, prompt judge/v1."
+  - "Для живого демо закреплены две страницы на том же SHA корпуса. Полный индекс восстановлен отдельно из ранее полученных данных."
+  - "После фиксации исследования технические проверки выполнялись на демо и dev. Числа качества относятся к неизменённым результатам этапа 06."
 completed:
-  - "Сохранён независимый отчёт с решением по всем 45 ID и поправками к эталонам, вопросам и gold-секциям."
-  - "Поправки интегрированы. Тест реального набора проверяет эталоны функциями must_include_found и code_present."
-  - "На рабочей копии проверены два индекса по 5815 точек и присутствие всех 51 gold-секций."
+  - "Исправлены привязка Qdrant к снимку, возврат HTTP 503 при сетевой ошибке, язык и цитаты. Уточнены вход и знаменатель judge."
+  - "Обновлены README и матрица требований. Подготовлены демонстрация, вопросы и доказательства."
 verification:
-  - command: "uv sync --locked --offline с временными UV_CACHE_DIR и UV_PROJECT_ENVIRONMENT"
-    result: "Exit 0, Python 3.12.15."
-  - command: "DATA_DIR=<изолированная копия>/data uv run --locked --no-sync flutter-rag dataset-check"
-    result: "Exit 0, 82 excerpts, 51 gold sections, 30 absent terms, verified 45."
-    artifact: "docs/evidence/stage05/README.md"
-  - command: "uv run --locked --no-sync pytest -o addopts= -q"
-    result: "Exit 0, 151 passed."
-  - command: "uv run --locked --no-sync ruff check . и uv run --locked --no-sync ruff format --check ."
-    result: "Обе команды exit 0. Проверка форматирования охватила 60 файлов."
-  - command: "uv export --locked --no-header --no-hashes --no-dev --no-emit-project и diff с requirements.txt"
-    result: "Exit 0, содержимое совпадает."
-  - command: "Qdrant scroll по payload section_ids для configs/full.yaml и configs/full-voyage.yaml"
-    result: "Exit 0, в каждой коллекции присутствуют все 51 gold-секция и 5815 точек."
+  - command: "uv sync --locked --offline, pytest, Ruff, экспорт зависимостей и пересчёт"
+    result: "Установка из кэша в чистом checkout, 172 теста, Ruff, побайтовое совпадение всех 25 исторических агрегатов."
+  - command: "ingest ×2, ask EN, отказ RU, curl к FastAPI и trace-show"
+    result: "Живой старт на пустом data dir, 73 точки, ноль вызовов embeddings при повторе, успешно прочитаны 6 наблюдений одной трассы."
+    artifact: "docs/evidence/stage08/live-demo.json"
+  - command: "Офлайн-реконструкция полного индекса и retrieval на dev"
+    result: "647 страниц, 2694 точки, результаты всех 15 dev-вопросов совпали с этапом 06."
+    artifact: "docs/evidence/stage08/full-index-rehearsal.json"
+  - command: "evaluate --config experiments/configs/s06-final.yaml --split dev --mode full --limit 1"
+    result: "Реальный ответ и judge на dev-001. CLI сообщил о преднамеренно ограниченном запуске."
+    artifact: "docs/evidence/stage08/dev-judge-smoke.json"
+  - command: "Регрессия API для русского ответа с Markdown-ссылкой и полный pytest"
+    result: "В исправлении v1.0.1 ответ проходит валидацию с первой попытки. 173 теста и Ruff прошли."
 not_verified:
-  - "Результаты поиска и генерации на принятой версии, калибровка min_score, индексы fixed/paragraph и сравнение вариантов генерации."
+  - "Полная загрузка и векторизация всех 647 страниц с нуля в этапе 08 и отключение живого сетевого Qdrant. Соответственно проверены кэшированный сценарий и инъекция ошибки."
+  - "Устная защита требует ответов студента."
 experiment:
   dataset_version: "flutter-qa-v1"
-  dev_sha256: "df6fb5d791a9b7889591d71d65b33a1e9f1ea49ea89dedc97e3e21f240d1100a"
-  test_sha256: "680ba531b37b71ba725796a75ea541ac8092845a59de704110cf15794426f2eb"
   corpus_snapshot: "flutter/website@4fee0255ef9f0c85f6dd37513bf659613f57e5eb"
-  config_id: "full-gemini-section512"
-  langfuse_run_id: null
-blockers: []
-integration: "https://github.com/yr3kdvdv/flutter-docs-rag/pull/15 — статус PR, CI и коммит слияния"
-next_action: "После слияния PR #15 записать гипотезы и порядок сравнений, затем запустить retrieval-only baseline на принятом dev."
+  historical_config_id: "s06-final"
+  historical_freeze_commit: "1e030daeb47c0b30726756e744700404027b0584"
+  demo_config_id: "defense-demo"
+next_action: "Задать первый вопрос про embeddings, дождаться ответа и разобрать его. Затем переходить по одному вопросу за раз."
 acceptance_criteria:
-  - "Сравнения этапа 06 проводятся на dev. Для запусков зафиксированы SHA, конфигурация, порядок сравнений и run/trace IDs."
-  - "Финальный test используется с --final после выбора конфигурации."
-student_explanation: "Вопросы, эталоны и источники сверены с одной версией документации Flutter. Для настройки используем 15 dev-вопросов. На 30 test-вопросах оценим уже выбранную конфигурацию."
+  - "Студент может объяснить embeddings, chunking, Top-K, rerank, промпты, отказы и Langfuse своими словами."
+  - "Студент может связать выбор конфигурации с dev-сравнениями и объяснить границы исторической оценки."
+student_explanation: "Embeddings помогают найти подходящие фрагменты Flutter, а LLM формулирует ответ со ссылками только после поиска. Качество найденных источников и качество текста оцениваются отдельно."
 ```
+
+[Финальный аудит предыдущего этапа](../reviews/final-audit.md)

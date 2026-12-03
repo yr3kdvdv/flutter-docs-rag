@@ -134,6 +134,7 @@ def test_retrieval_run_layout_and_metrics(tmp_path, make_rt):
     assert s.processed == 3 and s.errors == 0
     rows = read_raw(out)
     assert [r["id"] for r in rows] == ["dev-001", "dev-002", "dev-003"]
+    assert rows[0]["provider_usage"]["embedding"]["api_calls"] == 1
     assert rows[0]["ranked"] and "retrieval_metrics" in rows[0]
     assert "retrieval_metrics" not in rows[2]  # unanswerable: no retrieval metrics
     metrics = json.loads((out / "metrics.json").read_text())
@@ -176,7 +177,10 @@ def test_full_mode_error_rows_are_kept_and_resume_skips_done(tmp_path, make_rt):
     rows = read_raw(runs / "f1")
     assert len(rows) == 6  # error rows stay in raw
     assert [r["attempt"] for r in rows[3:]] == [2, 2, 2]
-    assert "Documentation excerpts" in judge.calls[0]["context"]  # judge saw the real context
+    assert judge.calls[0]["context"].startswith("[1] ")
+    assert "Constraints go down" in judge.calls[0]["context"]
+    assert judge.calls[0]["question"] not in judge.calls[0]["context"]
+    assert "Documentation excerpts:" not in judge.calls[0]["context"]
 
     # third call: everything is done -> nothing processed, no LLM call
     llm3 = FakeLLM()
@@ -193,7 +197,8 @@ def test_full_mode_error_rows_are_kept_and_resume_skips_done(tmp_path, make_rt):
     assert g["refusal_accuracy_answerable"] == {"k": 2, "n": 2, "rate": 1.0}
     assert g["refusal_accuracy_unanswerable"]["k"] == 0  # answered an unanswerable question
     assert g["must_include_terms"]["k"] == 2
-    assert g["judge_correctness"]["n"] == 3
+    assert g["judge_correctness"]["n"] == 2
+    assert len(judge.calls) == 2
     meta = json.loads((runs / "f1" / "meta.json").read_text())
     assert len(meta["errors"]) == 3 and len(meta["invocations"]) == 3 and meta["complete"]
 
@@ -226,6 +231,16 @@ def test_resume_with_other_settings_is_refused(tmp_path, make_rt):
         run_evaluation(
             rt, dataset(tmp_path), mode="full", run_id="m1", runs_dir=runs, judge=FakeJudge()
         )
+
+
+def test_resume_rejects_generator_prompt_drift(tmp_path, make_rt, monkeypatch):
+    rt = make_rt()
+    run_evaluation(rt, dataset(tmp_path), mode="retrieval", run_id="r1", runs_dir=tmp_path, limit=1)
+    metadata = rt.run_metadata()
+    metadata["prompt_sha256"] = "changed"
+    monkeypatch.setattr(rt, "run_metadata", lambda: metadata)
+    with pytest.raises(RunMismatchError, match="prompt_sha256"):
+        run_evaluation(rt, dataset(tmp_path), mode="retrieval", run_id="r1", runs_dir=tmp_path)
 
 
 def test_split_guard_and_snapshot_guard(tmp_path, make_rt):
